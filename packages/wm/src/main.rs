@@ -6,7 +6,8 @@
   all(not(debug_assertions), target_os = "windows"),
   windows_subsystem = "windows"
 )]
-#![warn(clippy::all, clippy::pedantic)]
+#![warn(clippy::all)]
+#![warn(clippy::pedantic)]
 #![feature(iterator_try_collect)]
 
 #[cfg(target_os = "macos")]
@@ -30,7 +31,9 @@ use wm_platform::{
 };
 
 use crate::{
-  ipc_server::IpcServer, sys_tray::SystemTray, user_config::UserConfig,
+  ipc_server::IpcServer,
+  sys_tray::SystemTray,
+  user_config::UserConfig,
   wm::WindowManager,
 };
 
@@ -44,6 +47,7 @@ mod traits;
 mod user_config;
 mod wm;
 mod wm_state;
+mod animations;
 
 #[cfg(test)]
 mod test_utils;
@@ -70,15 +74,11 @@ fn main() -> anyhow::Result<()> {
           start_wm(config_path, verbosity, &dispatcher).await;
 
         if let Err(err) = &start_res {
-          // If unable to start the WM, the error is fatal and a message
-          // dialog is shown.
           tracing::error!("{:?}", err);
           dispatcher.show_error_dialog("Fatal error", &err.to_string());
         }
 
         if let Err(err) = dispatcher.stop_event_loop() {
-          // Forcefully exit the process to ensure the event loop is
-          // stopped.
           tracing::error!("Failed to stop event loop gracefully: {}", err);
           process::exit(1);
         }
@@ -87,11 +87,8 @@ fn main() -> anyhow::Result<()> {
       })
     });
 
-    // Run event loop (blocks until shutdown). This must be on the main
-    // thread for macOS compatibility.
     event_loop.run()?;
 
-    // Wait for clean exit of the WM.
     task_handle.join().unwrap()
   } else {
     let rt = tokio::runtime::Runtime::new()?;
@@ -107,7 +104,6 @@ async fn start_wm(
 ) -> anyhow::Result<()> {
   setup_logging(&verbosity)?;
 
-  // Ensure that only one instance of the WM is running.
   let _single_instance = SingleInstance::new()?;
 
   #[cfg(target_os = "macos")]
@@ -120,18 +116,14 @@ async fn start_wm(
     }
   }
 
-  // Parse and validate user config.
   let mut config = UserConfig::new(config_path)?;
 
-  // Add application icon to system tray.
   let mut tray = SystemTray::new(&config.path, dispatcher.clone())?;
 
   let mut wm = WindowManager::new(&mut config, dispatcher.clone())?;
 
   let mut ipc_server = IpcServer::start().await?;
 
-  // On Windows, start watcher process for restoring hidden windows on
-  // crash. macOS' hidden windows are always accessible.
   #[cfg(target_os = "windows")]
   if let Err(err) = start_watcher_process() {
     tracing::warn!(
@@ -142,15 +134,11 @@ async fn start_wm(
     );
   }
 
-  // On macOS, update the current process' PATH variable so that
-  // `shell-exec` can resolve programs defined in the shell's PATH. Skip if
-  // running via a terminal.
   #[cfg(target_os = "macos")]
   if !std::io::stdin().is_terminal() {
     update_path_env();
   }
 
-  // Start listening for platform events after populating initial state.
   let mut window_listener = WindowListener::new(dispatcher)?;
   let mut display_listener = DisplayListener::new(dispatcher)?;
   let mut mouse_listener = MouseListener::new(
@@ -169,7 +157,6 @@ async fn start_wm(
     dispatcher,
   )?;
 
-  // Run user's startup commands.
   if let Err(err) = wm.process_commands(
     &config.value.general.startup_commands.clone(),
     None,
@@ -178,6 +165,12 @@ async fn start_wm(
     tracing::error!("{:?}", err);
     dispatcher.show_error_dialog("Non-fatal error", &err.to_string());
   }
+
+  // Create an interval for window animations (approximately 60 FPS).
+  let mut animation_interval =
+    tokio::time::interval(Duration::from_millis(16));
+  animation_interval
+    .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
   // Create an interval for periodically cleaning up invalid windows.
   let mut cleanup_interval = tokio::time::interval(Duration::from_secs(5));
@@ -213,7 +206,10 @@ async fn start_wm(
       Some(event) = keybinding_listener.next_event() => {
         tracing::debug!("Received keyboard event: {:?}", event);
         wm.process_event(PlatformEvent::Keybinding(event), &mut config)
-      }
+      },
+      _ = animation_interval.tick() => {
+        wm.tick_animations()
+      },
       _ = cleanup_interval.tick() => {
         if wm.state.is_paused {
           Ok(())
@@ -243,12 +239,10 @@ async fn start_wm(
       Some(wm_event) = wm.event_rx.recv() => {
         tracing::debug!("Received WM event: {:?}", wm_event);
 
-        // Disable mouse listener when the WM is paused.
         if let WmEvent::PauseChanged { is_paused } = wm_event {
           let _ = mouse_listener.enable(!is_paused);
         }
 
-        // Update keybinding and mouse listeners on config changes.
         if matches!(
           wm_event,
           WmEvent::UserConfigChanged { .. }
@@ -311,12 +305,10 @@ fn setup_logging(verbosity: &Verbosity) -> anyhow::Result<()> {
 
   let subscriber = tracing_subscriber::registry()
     .with(
-      // Output to stdout with specified verbosity level.
       fmt::Layer::new()
         .with_writer(std::io::stdout.with_max_level(verbosity.level())),
     )
     .with(
-      // Output to error log file.
       fmt::Layer::new()
         .with_writer(error_writer.with_max_level(Level::ERROR)),
     );
@@ -331,12 +323,7 @@ fn setup_logging(verbosity: &Verbosity) -> anyhow::Result<()> {
   Ok(())
 }
 
-/// Launches watcher binary (Windows-only). This is a separate process that
-/// is responsible for restoring hidden windows in case the main WM process
-/// crashes.
-///
-/// This assumes the watcher binary exists in the same directory as the
-/// WM binary.
+/// Launches watcher binary (Windows-only).
 #[allow(unused)]
 fn start_watcher_process() -> anyhow::Result<tokio::process::Child, Error>
 {
@@ -351,18 +338,11 @@ fn start_watcher_process() -> anyhow::Result<tokio::process::Child, Error>
 }
 
 /// Updates the current process' PATH by querying the login shell.
-///
-/// Apps launched outside a terminal (Spotlight, Finder, login items)
-/// inherit a PATH that only contains `/usr/bin:/bin:/usr/sbin:/sbin`. This
-/// causes `shell-exec` to fail for binaries that aren't in the system
-/// PATH.
 #[cfg(target_os = "macos")]
 fn update_path_env() {
   let shell =
     std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
 
-  // Use `-l` and `-i` (login + interactive) so that both profile and rc
-  // files are sourced.
   let path_var = match std::process::Command::new(&shell)
     .args(["-lic", "printf '%s' \"$PATH\""])
     .output()
@@ -383,3 +363,4 @@ fn update_path_env() {
     );
   }
 }
+

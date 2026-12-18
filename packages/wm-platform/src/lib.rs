@@ -1,3 +1,4 @@
+
 #![warn(clippy::all, clippy::pedantic)]
 #![allow(clippy::missing_errors_doc)]
 #![feature(iterator_try_collect)]
@@ -33,11 +34,33 @@ pub use platform_event::*;
 pub use single_instance::*;
 pub use thread_bound::*;
 pub use window_listener::*;
+
+#[cfg(target_os = "windows")]
+pub use platform_impl::{
+    hide_workspace_preview,
+    show_workspace_preview,
+    show_workspace_transition,
+    update_workspace_preview,
+    update_workspace_transition,
+    WorkspaceOverlay,
+    WorkspaceThumbnail,
+};
+
 // TODO: Avoid exposing `windows` crate types in the public API.
 #[cfg(target_os = "windows")]
 pub use windows::Win32::UI::WindowsAndMessaging::{
-  SET_WINDOW_POS_FLAGS, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
-  SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOSENDCHANGING, WINDOW_EX_STYLE,
-  WINDOW_STYLE, WS_CAPTION, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-  WS_MAXIMIZEBOX,
+    SET_WINDOW_POS_FLAGS,
+    SWP_ASYNCWINDOWPOS,
+    SWP_FRAMECHANGED,
+    SWP_NOACTIVATE,
+    SWP_NOCOPYBITS,
+    SWP_NOSENDCHANGING,
+    SWP_NOZORDER,
+    WINDOW_EX_STYLE,
+    WINDOW_STYLE,
+    WS_CAPTION,
+    WS_CHILD,
+    WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW,
+    WS_MAXIMIZEBOX,
 };

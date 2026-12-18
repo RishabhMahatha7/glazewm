@@ -1,3 +1,6 @@
+
+use std::time::Instant;
+
 use anyhow::{bail, Context};
 use tokio::sync::mpsc::{self};
 use tracing::warn;
@@ -9,7 +12,11 @@ use wm_common::{
   WmEvent,
 };
 #[cfg(target_os = "windows")]
-use wm_platform::NativeWindowWindowsExt;
+use wm_platform::{
+  NativeWindowWindowsExt, WindowZOrder,
+  SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOCOPYBITS,
+  SWP_NOSENDCHANGING, SWP_NOZORDER,
+};
 use wm_platform::{
   Dispatcher, LengthValue, PlatformEvent, RectDelta, WindowEvent,
 };
@@ -73,6 +80,122 @@ impl WindowManager {
     })
   }
 
+  /// Advances active window and workspace animations.
+  pub fn tick_animations(&mut self) -> anyhow::Result<()> {
+    let now = Instant::now();
+    let frames = self.state.animation_engine.tick(now);
+
+    #[cfg(target_os = "windows")]
+    {
+      // Update individual window animations.
+      for (id, rect) in frames {
+        let Some(container) = self.state.container_by_id(id) else {
+          self.state.animation_engine.cancel(&id);
+          self.state.animated_rects.remove(&id);
+          continue;
+        };
+
+        let Ok(window) = container.as_window_container() else {
+          self.state.animation_engine.cancel(&id);
+          self.state.animated_rects.remove(&id);
+          continue;
+        };
+
+        // Stop animating if the user starts dragging the window.
+        if window.active_drag().is_some() {
+          self.state.animation_engine.cancel(&id);
+          self.state.animated_rects.remove(&id);
+          continue;
+        }
+
+        // Never animate minimized or fullscreen windows.
+        if matches!(
+          window.state(),
+          WindowState::Minimized | WindowState::Fullscreen(_)
+        ) {
+          self.state.animation_engine.cancel(&id);
+          self.state.animated_rects.remove(&id);
+          continue;
+        }
+
+        let result = window.native().set_window_pos(
+          &WindowZOrder::Normal,
+          &rect,
+          SWP_NOACTIVATE
+            | SWP_NOCOPYBITS
+            | SWP_NOSENDCHANGING
+            | SWP_ASYNCWINDOWPOS
+            | SWP_NOZORDER,
+        );
+
+        if let Err(err) = result {
+          tracing::warn!(
+            "Failed to update animated window position: {}",
+            err
+          );
+
+          self.state.animation_engine.cancel(&id);
+          self.state.animated_rects.remove(&id);
+          continue;
+        }
+
+        if self.state.animation_engine.is_animating(&id) {
+          self.state.animated_rects.insert(id, rect);
+        } else {
+          self.state.animated_rects.remove(&id);
+        }
+      }
+
+      // Update the workspace transition overlay.
+      let workspace_frame = self
+        .state
+        .workspace_transition
+        .as_ref()
+        .map(|transition| {
+          (
+            transition.sample(now),
+            transition.is_finished(now),
+          )
+        });
+
+      if let Some(((outgoing_offset, incoming_offset), finished)) =
+        workspace_frame
+      {
+        let update_result =
+          wm_platform::update_workspace_transition(
+            &self.state.dispatcher,
+            outgoing_offset,
+            incoming_offset,
+          );
+
+        if let Err(err) = update_result {
+          warn!(
+            "Failed to update workspace transition: {:?}",
+            err
+          );
+
+          let _ = wm_platform::hide_workspace_preview(
+            &self.state.dispatcher,
+          );
+
+          self.state.workspace_transition = None;
+        } else if finished {
+          // Ensure the final frame is applied before removing the overlay.
+          let _ = wm_platform::hide_workspace_preview(
+            &self.state.dispatcher,
+          );
+
+          self.state.workspace_transition = None;
+        }
+      }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    let _ = frames;
+
+    Ok(())
+  }
+
   pub fn process_event(
     &mut self,
     event: PlatformEvent,
@@ -85,7 +208,6 @@ impl WindowManager {
         handle_display_settings_changed(state, config)
       }
       PlatformEvent::Keybinding(keybinding_event) => {
-        // Find the keybinding config that matches this keybinding.
         let commands = config
           .active_keybinding_configs(
             &self.state.binding_modes,
@@ -100,7 +222,6 @@ impl WindowManager {
           self.process_commands(&commands, None, config)?;
         }
 
-        // Return early since we don't want to redraw twice.
         return Ok(());
       }
       PlatformEvent::Mouse(event) => {
@@ -158,7 +279,6 @@ impl WindowManager {
   ) -> anyhow::Result<Uuid> {
     let state = &mut self.state;
 
-    // Get the container to run WM commands with.
     let subject_container = match subject_container_id {
       Some(id) => state.container_by_id(id).with_context(|| {
         format!("No container found with the given ID '{id}'.")
@@ -198,8 +318,6 @@ impl WindowManager {
         config,
       )?;
 
-      // Update the subject container in case the container type changes.
-      // For example, when going from a tiling to a floating window.
       current_subject_container =
         if current_subject_container.is_detached() {
           match state.container_by_id(current_subject_container.id()) {
@@ -221,7 +339,6 @@ impl WindowManager {
     state: &mut WmState,
     config: &mut UserConfig,
   ) -> anyhow::Result<()> {
-    // No-op if WM is currently paused.
     if state.is_paused && *command != InvokeCommand::WmTogglePause {
       return Ok(());
     }
@@ -253,7 +370,6 @@ impl WindowManager {
       InvokeCommand::Close => {
         match subject_container.as_window_container() {
           Ok(window) => {
-            // Window handle might no longer be valid here.
             if let Err(err) = window.native().close() {
               warn!("Failed to close window: {:?}", err);
             }
@@ -428,9 +544,9 @@ impl WindowManager {
                 config,
               )?;
             }
+
             Ok(())
           }
-
           _ => Ok(()),
         }
       }
@@ -471,6 +587,7 @@ impl WindowManager {
         } else {
           subject_container.workspace().context("No workspace.")?
         };
+
         update_workspace_config(&workspace, state, config, new_config)
       }
       InvokeCommand::Resize(args) => {
@@ -508,8 +625,6 @@ impl WindowManager {
             config,
           )?;
 
-          // Allow size and position to be set if window has not previously
-          // been manually placed.
           if !window.has_custom_floating_placement() {
             if width.is_some() || height.is_some() {
               set_window_size(
@@ -594,7 +709,6 @@ impl WindowManager {
         }
       }
       InvokeCommand::SetTitleBarVisibility {
-        // LINT: `visibility` is only used on Windows.
         #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
         visibility,
       } => match subject_container.as_window_container() {
@@ -607,7 +721,6 @@ impl WindowManager {
         }
         _ => Ok(()),
       },
-      // LINT: `args` is only used on Windows.
       #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
       InvokeCommand::SetTransparency(args) => {
         match subject_container.as_window_container() {
@@ -787,11 +900,8 @@ impl WindowManager {
   ) {
     self.state.emit_event(WmEvent::ApplicationExiting);
 
-    // Ensure that the WM is unpaused, otherwise, shutdown commands won't
-    // get executed.
     self.state.is_paused = false;
 
-    // Run user's shutdown commands.
     if let Err(err) = self.process_commands(
       &config.value.general.shutdown_commands.clone(),
       None,
@@ -800,7 +910,6 @@ impl WindowManager {
       tracing::warn!("Failed to run shutdown commands: {:?}", err);
     }
 
-    // Emit remaining WM events before exiting.
     while let Ok(wm_event) = self.event_rx.try_recv() {
       tracing::info!(
         "Emitting WM event before shutting down: {:?}",

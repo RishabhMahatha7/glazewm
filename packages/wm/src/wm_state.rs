@@ -1,3 +1,5 @@
+
+use std::collections::HashMap;
 use std::time::Instant;
 
 use anyhow::Context;
@@ -12,6 +14,7 @@ use wm_platform::{
 use wm_platform::{NativeWindowWindowsExt, OpacityValue};
 
 use crate::{
+  animations::{AnimationEngine, WorkspaceTransition},
   commands::{
     container::set_focused_descendant,
     general::platform_sync,
@@ -28,37 +31,35 @@ use crate::{
 };
 
 pub struct WmState {
-  /// Root node of the container tree. Monitors are the children of the
-  /// root node, followed by workspaces, then split containers/windows.
+  /// Root node of the container tree.
   pub root_container: RootContainer,
 
   pub dispatcher: Dispatcher,
 
   pub pending_sync: PendingSync,
 
+  /// Animation engine responsible for window transitions.
+  pub animation_engine: AnimationEngine,
+
+  /// Interpolated rectangles for the current animation frame.
+  pub animated_rects: HashMap<Uuid, Rect>,
+
+  /// Active workspace slide transition.
+  pub workspace_transition: Option<WorkspaceTransition>,
+
   /// Name of the most recently focused workspace.
-  ///
-  /// Used for the `general.toggle_workspace_on_refocus` option on
-  /// workspace focus.
   pub recent_workspace_name: Option<String>,
 
   /// The previously focused window that had focus effects applied.
-  ///
-  /// Used to efficiently update window effects by only removing focus
-  /// effects from the previous window rather than all windows when focus
-  /// changes.
   pub prev_effects_window: Option<WindowContainer>,
 
   /// Time since a previously focused window was unmanaged or minimized.
-  ///
-  /// Used to decide whether to override incoming focus events.
   pub unmanaged_or_minimized_timestamp: Option<Instant>,
 
   /// Configs of currently enabled binding modes.
   pub binding_modes: Vec<BindingModeConfig>,
 
-  /// Windows that the WM should ignore. Windows can be added via the
-  /// `ignore` command.
+  /// Windows that the WM should ignore.
   pub ignored_windows: Vec<NativeWindow>,
 
   /// Whether the WM is paused.
@@ -87,6 +88,11 @@ impl WmState {
       root_container: RootContainer::new(),
       dispatcher,
       pending_sync: PendingSync::default(),
+
+      animation_engine: AnimationEngine::new(),
+      animated_rects: HashMap::new(),
+      workspace_transition: None,
+
       prev_effects_window: None,
       recent_workspace_name: None,
       unmanaged_or_minimized_timestamp: None,
@@ -106,11 +112,8 @@ impl WmState {
     &mut self,
     config: &mut UserConfig,
   ) -> anyhow::Result<()> {
-    // Get the originally focused window when the WM was started.
     let focused_window = self.dispatcher.focused_window().ok();
 
-    // Create a monitor, and consequently a workspace, for each detected
-    // native monitor.
     for native_display in self.dispatcher.sorted_displays()? {
       if let Ok(native_properties) =
         NativeMonitorProperties::try_from(&native_display)
@@ -121,8 +124,6 @@ impl WmState {
       }
     }
 
-    // Manage windows in reverse z-order (bottom to top). This helps to
-    // preserve the original stacking order.
     for native_window in
       self.dispatcher.visible_windows()?.into_iter().rev()
     {
@@ -229,7 +230,6 @@ impl WmState {
   ) -> anyhow::Result<Option<Monitor>> {
     let origin_rect = origin_monitor.native_properties().bounds;
 
-    // Create a tuple of monitors and their rect.
     let monitors_with_rect = self
       .monitors()
       .into_iter()
@@ -266,13 +266,7 @@ impl WmState {
     Ok(closest_monitor)
   }
 
-  /// Determines the preferred hide corner for each monitor. Used for
-  /// [`HideMethod::PlaceInCorner`].
-  ///
-  /// The corner is chosen by simulating a 400x400 window frame in the
-  /// bottom-left and bottom-right of the monitor's working area, then
-  /// picking the side that overlaps the least with other monitors'
-  /// working areas (ties favor bottom-right).
+  /// Determines the preferred hide corner for each monitor.
   pub fn monitors_by_hide_corner(&self) -> Vec<(Monitor, HideCorner)> {
     const TEST_FRAME_SIZE: i32 = 400;
     const VISIBLE_SLIVER: i32 = 1;
@@ -327,7 +321,7 @@ impl WmState {
       .collect()
   }
 
-  /// Gets window that corresponds to the given `NativeWindow`.
+  /// Gets window that corresponds to the given NativeWindow.
   pub fn window_from_native(
     &self,
     native_window: &NativeWindow,
@@ -349,10 +343,6 @@ impl WmState {
   }
 
   /// Gets a workspace and its name by the given target.
-  ///
-  /// Returns a tuple of the workspace name and the `Workspace` instance
-  /// if active.
-  #[allow(clippy::too_many_lines)]
   pub fn workspace_by_target(
     &self,
     origin_workspace: &Workspace,
@@ -361,10 +351,8 @@ impl WmState {
   ) -> anyhow::Result<(Option<String>, Option<Workspace>)> {
     let (name, workspace) = match target {
       WorkspaceTarget::Name(name) => {
-        #[allow(clippy::match_bool)]
         match origin_workspace.config().name == name {
           false => (Some(name.clone()), self.workspace_by_name(&name)),
-          // Toggle the workspace if it's already focused.
           true if config.value.general.toggle_workspace_on_refocus => (
             self.recent_workspace_name.clone(),
             self
@@ -506,7 +494,6 @@ impl WmState {
 
         (previous_workspace_name, previous_workspace)
       }
-
       WorkspaceTarget::Direction(direction) => {
         let origin_monitor =
           origin_workspace.monitor().context("No focused monitor.")?;
@@ -528,10 +515,6 @@ impl WmState {
   }
 
   /// Gets windows that should be redrawn.
-  ///
-  /// When redrawing after a command that changes a window's type (e.g.
-  /// tiling -> floating), the original detached window might still be
-  /// queued for a redraw and should be filtered out.
   pub fn windows_to_redraw(&self) -> Vec<WindowContainer> {
     self
       .pending_sync
@@ -543,18 +526,12 @@ impl WmState {
       .collect()
   }
 
-  /// Gets the currently focused container. This can either be a window or
-  /// a workspace without any descendant windows.
+  /// Gets the currently focused container.
   pub fn focused_container(&self) -> Option<Container> {
     self.root_container.descendant_focus_order().next()
   }
 
   /// Emits a WM event through an MSPC channel.
-  ///
-  /// Does not emit events while the WM is paused or populating initial
-  /// state. This is to prevent events (e.g. workspace activation events)
-  /// from being emitted via IPC server before the initial state is
-  /// prepared.
   pub fn emit_event(&self, event: WmEvent) {
     if self.has_initialized
       && (!self.is_paused || matches!(event, WmEvent::PauseChanged { .. }))
@@ -578,26 +555,21 @@ impl WmState {
       .find(|container| container.id() == id)
   }
 
-  /// Gets container to focus after the given window is unmanaged,
-  /// minimized, or moved to another workspace.
+  /// Gets the container to focus after the given window is removed.
   pub fn focus_target_after_removal(
     &self,
     removed_window: &WindowContainer,
   ) -> Option<Container> {
-    // If the removed window is not focused, no need to change focus.
     if self.focused_container() != Some(removed_window.clone().into()) {
       return None;
     }
 
-    // Get descendant focus order excluding the removed container.
     let workspace = removed_window.workspace()?;
     let descendant_focus_order = workspace
       .descendant_focus_order()
       .filter(|descendant| descendant.id() != removed_window.id())
       .collect::<Vec<_>>();
 
-    // Get focus target that matches the removed window type. This applies
-    // for windows that aren't in a minimized state.
     let focus_target_of_type = descendant_focus_order
       .iter()
       .filter_map(|descendant| descendant.as_window_container().ok())
@@ -657,12 +629,6 @@ impl WmState {
   }
 
   /// Cleans up windows that are no longer alive.
-  ///
-  /// This addresses the "ghost window" issue where applications may
-  /// terminate without sending window destroy events, leaving invalid
-  /// windows in WM state.
-  ///
-  /// See: <https://github.com/glzr-io/glazewm/issues/1219>
   pub fn cleanup_invalid_windows(&mut self) -> anyhow::Result<()> {
     let invalid_windows = self
       .windows()
@@ -674,7 +640,6 @@ impl WmState {
       unmanage_window(window, self)?;
     }
 
-    // Prune ignored windows that are no longer valid.
     self.ignored_windows.retain(NativeWindow::is_valid);
 
     Ok(())
@@ -683,18 +648,19 @@ impl WmState {
 
 impl Drop for WmState {
   fn drop(&mut self) {
+    self.animation_engine.clear();
+    self.animated_rects.clear();
+    self.workspace_transition = None;
+
     let managed_windows = self.windows();
 
     for window in &managed_windows {
-      // Redraw windows to their intended positions. On macOS, this will
-      // unhide windows that are on other workspaces.
       if let Ok(rect) = window.to_rect() {
         if let Err(err) = window.native().set_frame(&rect) {
           warn!("Failed to redraw window on cleanup: {:?}", err);
         }
       }
 
-      // Reset any effects on Windows.
       #[cfg(target_os = "windows")]
       {
         if let Err(err) = window.native().show() {
